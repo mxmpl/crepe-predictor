@@ -16,7 +16,7 @@ Exporting checkpoints additionally requires `torch` and `onnxscript`, listed as 
 
 ## API
 
-Inference goes through `crepe_predictor.CrepePredictor`; `crepe_predictor.to_kaldi_pitch` converts its output for Kaldi.
+Inference goes through `crepe_predictor.CrepePredictor`; `crepe_predictor.to_kaldi_pitch` converts its output for Kaldi, using `detect_voicing` and `nccf_to_pov`.
 
 ### `CrepePredictor(capacity="full", *, checkpoint=None, providers=None, session_options=None)`
 
@@ -36,9 +36,21 @@ Calling a `CrepePredictor` estimates pitch from 16 kHz mono `audio` (a 1-D array
 - `frame_shift`: frame spacing in seconds (the hop), rounded to a whole number of samples.
 - `batch_size`: maximum number of frames passed to the model at once. Peak memory grows with it, not with the length of `audio`. The result does not depend on it, except for last-bit rounding when ONNX Runtime runs on several threads, which already varied with the length of `audio`. Larger values can be faster on GPU. On CUDA it must stay below 8192 for the `full` model (65536 for `tiny`).
 
+### `CrepePredictor.download(capacity) -> Path`
+
+Downloads the checkpoint for `capacity` into the cache unless it is already there, and returns its path.
+
 ### `to_kaldi_pitch(pitch) -> np.ndarray`
 
 Converts an `(n_frames, 2)` array of `(POV, pitch)`, from a `CrepePredictor` or another pitch extractor, into `(NCCF, pitch)` compatible with Kaldi's `process-pitch`: unvoiced frames are detected with a voicing HMM, pitch is interpolated over them, and POV is converted to an NCCF value. Raises `ValueError` if no frame is voiced.
+
+### `detect_voicing(pov) -> np.ndarray`
+
+Decides which frames are voiced from a 1-D array of probabilities of voicing, along the Viterbi path of a two-state HMM that favors staying voiced or unvoiced. Returns 1 for voiced frames and 0 for unvoiced ones. This is the decision `to_kaldi_pitch` uses.
+
+### `nccf_to_pov(nccf) -> np.ndarray`
+
+Converts NCCF values, e.g. from Kaldi's `compute-kaldi-pitch-feats`, into probabilities of voicing, with the mapping of Kaldi's `process-pitch`. `to_kaldi_pitch` uses its inverse.
 
 ## Usage
 

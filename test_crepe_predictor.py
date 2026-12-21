@@ -26,6 +26,8 @@ from crepe_predictor import (
     _resolve_checkpoint,
     _viterbi,
     _viterbi_centers,
+    detect_voicing,
+    nccf_to_pov,
     to_kaldi_pitch,
 )
 from export_torchcrepe_to_onnx import CREPE, convert_from_torchcrepe, export_crepe_to_onnx
@@ -229,13 +231,30 @@ def test_resolve_checkpoint_missing_explicit_path_raises(tmp_path):
 
 
 def test_to_kaldi_pitch_interpolates_unvoiced_and_converts_pov_to_nccf():
-    # runs must be long enough to overcome the voicing HMM's continuity prior (see _predict_voicing)
+    # runs must be long enough to overcome the voicing HMM's continuity prior (see detect_voicing)
     pov = np.concatenate([np.zeros(15), np.full(15, 0.95), np.zeros(15)])
     pitch = np.concatenate([np.full(15, 100.0), np.full(15, 150.0), np.full(15, 100.0)])
     nccf_pitch = to_kaldi_pitch(np.stack([pov, pitch], axis=1))
     assert nccf_pitch.shape == (45, 2)
     assert np.all(nccf_pitch[:, 1] > 0)
     assert np.all((nccf_pitch[:, 0] >= 0) & (nccf_pitch[:, 0] <= 1))
+
+
+def test_detect_voicing_smooths_isolated_frames():
+    pov = np.concatenate([np.zeros(20), np.full(20, 0.95), np.zeros(20)])
+    pov[10] = 0.95  # isolated confident frame in an unvoiced run
+    pov[30] = 0.0  # isolated unconfident frame in a voiced run
+    voicing = detect_voicing(pov)
+    expected = np.concatenate([np.zeros(20), np.ones(20), np.zeros(20)]).astype(int)
+    np.testing.assert_array_equal(voicing, expected)
+
+
+def test_nccf_to_pov_is_increasing_probability():
+    nccf = np.linspace(0, 1, 101)
+    pov = nccf_to_pov(nccf)
+    assert pov.shape == nccf.shape
+    assert np.all((pov > 0) & (pov < 1))
+    assert np.all(np.diff(pov) > 0)
 
 
 def test_to_kaldi_pitch_raises_when_no_frame_is_voiced():
@@ -370,7 +389,7 @@ def test_download_raises_and_leaves_no_file_on_checksum_mismatch(tmp_path, monke
     monkeypatch.setattr(
         crepe_predictor.urllib.request, "urlopen", lambda url, timeout=None: _FakeResponse(b"corrupted")
     )
-    with pytest.raises(ValueError, match="checksum mismatch"):
+    with pytest.raises(RuntimeError, match="checksum mismatch"):
         crepe_predictor._download("tiny", destination)
     assert not destination.exists()
 
@@ -399,3 +418,32 @@ def test_resolve_checkpoint_skips_download_when_cached(tmp_path, monkeypatch):
     monkeypatch.setattr(crepe_predictor, "_download", fail_download)
     path = _resolve_checkpoint("tiny", None)
     assert path == tmp_path / "tiny.onnx"
+
+
+def test_download_returns_cached_path_without_downloading(tmp_path, monkeypatch):
+    monkeypatch.setenv("CREPE_CACHE_DIR", str(tmp_path))
+    cached = tmp_path / "crepe_predictor" / "checkpoints" / "small.onnx"
+    cached.parent.mkdir(parents=True)
+    cached.touch()
+
+    def fail_download(capacity, destination):
+        raise AssertionError("should not download when the checkpoint is already cached")
+
+    monkeypatch.setattr(crepe_predictor, "_download", fail_download)
+    assert CrepePredictor.download("small") == cached
+
+
+def test_download_fetches_missing_checkpoint_into_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("CREPE_CACHE_DIR", str(tmp_path))
+    data = b"data"
+    monkeypatch.setitem(crepe_predictor._CHECKSUMS, "tiny", hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(crepe_predictor.urllib.request, "urlopen", lambda url, timeout=None: _FakeResponse(data))
+    path = CrepePredictor.download("tiny")
+    assert path == tmp_path / "crepe_predictor" / "checkpoints" / "tiny.onnx"
+    assert path.read_bytes() == data
+
+
+def test_download_rejects_invalid_capacity(monkeypatch):
+    monkeypatch.setattr(crepe_predictor, "_download", lambda capacity, destination: None)
+    with pytest.raises(ValueError, match="invalid capacity 'huge'"):
+        CrepePredictor.download(cast(crepe_predictor.Capacity, "huge"))

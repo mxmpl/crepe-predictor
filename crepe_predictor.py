@@ -13,7 +13,7 @@ os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 import onnxruntime as ort
 import scipy.interpolate
 
-__all__ = ["WINDOW_SIZE", "Capacity", "CrepePredictor", "to_kaldi_pitch"]
+__all__ = ["WINDOW_SIZE", "Capacity", "CrepePredictor", "detect_voicing", "nccf_to_pov", "to_kaldi_pitch"]
 
 Capacity = Literal["tiny", "small", "medium", "large", "full"]
 
@@ -131,17 +131,40 @@ def _predict(
     return np.stack([confidence, frequency], axis=1)
 
 
-def _predict_voicing(confidence: np.ndarray) -> np.ndarray:
-    """Viterbi path over voiced (1) vs unvoiced (0) frames from the voicing confidence."""
+def detect_voicing(pov: np.ndarray) -> np.ndarray:
+    """Decide which frames are voiced, from their probability of voicing.
+
+    Decodes a two-state (unvoiced, voiced) HMM along a Viterbi path, with a strong prior on
+    staying in the same state, so that isolated confident or unconfident frames do not flip it.
+    This is the voicing decision :func:`to_kaldi_pitch` uses to choose the frames to interpolate.
+
+    Args:
+        pov: A 1-D array of probabilities of voicing in ``[0, 1]``, one per frame, e.g. the first
+            column of the output of a :class:`CrepePredictor`.
+
+    Returns:
+        A 1-D integer array of the same length: 1 for voiced frames, 0 for unvoiced ones.
+    """
     means, variance = np.array([0.0, 1.0]), 0.25  # unvoiced and voiced states
-    log_emit = -((confidence[:, None] - means) ** 2) / (2 * variance)  # gaussian, up to a constant
+    log_emit = -((pov[:, None] - means) ** 2) / (2 * variance)  # gaussian, up to a constant
     log_start = np.log([0.5, 0.5])
     log_trans = np.log([[0.99, 0.01], [0.01, 0.99]])  # prior on continuous voicing state
     return _viterbi(log_start, log_trans, log_emit, max_jump=1)
 
 
-def _nccf_to_pov(nccf: np.ndarray) -> np.ndarray:
-    """Normalized cross-correlation to probability of voicing (Povey, ICASSP 2014)."""
+def nccf_to_pov(nccf: np.ndarray) -> np.ndarray:
+    """Convert a normalized cross-correlation function (NCCF) into a probability of voicing.
+
+    This is the mapping Kaldi's ``process-pitch`` applies (Ghahremani et al., ICASSP 2014).
+    :func:`to_kaldi_pitch` inverts it to turn a probability of voicing back into an NCCF.
+
+    Args:
+        nccf: An array of NCCF values, typically in ``[0, 1]``, e.g. the first column of the
+            output of Kaldi's ``compute-kaldi-pitch-feats``.
+
+    Returns:
+        An array of the same shape, of probabilities of voicing in ``(0, 1)``.
+    """
     y = -5.2 + 5.4 * np.exp(7.5 * (nccf - 1)) + 4.8 * nccf - 2 * np.exp(-10 * nccf) + 4.2 * np.exp(20 * (nccf - 1))
     return 1 / (1 + np.exp(-y))
 
@@ -167,7 +190,7 @@ def _cache_dir() -> Path:
 
 
 def _download(capacity: Capacity, destination: Path) -> None:
-    """Download the reference ONNX checkpoint from GitHub."""
+    """Download the reference ONNX checkpoint to ``destination``, checking its SHA-256."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp_dir:
         tmp = Path(tmp_dir) / destination.name
@@ -177,7 +200,7 @@ def _download(capacity: Capacity, destination: Path) -> None:
                 f.write(chunk)
                 digest.update(chunk)
         if digest.hexdigest() != _CHECKSUMS[capacity]:
-            raise ValueError(
+            raise RuntimeError(
                 f"checksum mismatch for the {capacity!r} checkpoint: "
                 f"expected {_CHECKSUMS[capacity]}, got {digest.hexdigest()}"
             )
@@ -191,10 +214,7 @@ def _resolve_checkpoint(capacity: Capacity, checkpoint: str | Path | None) -> Pa
         if not path.is_file():
             raise FileNotFoundError(f"No checkpoint at {path}")
         return path
-    path = _cache_dir() / f"{capacity}.onnx"
-    if not path.is_file():
-        _download(capacity, path)
-    return path
+    return CrepePredictor.download(capacity)
 
 
 def to_kaldi_pitch(pitch: np.ndarray) -> np.ndarray:
@@ -214,7 +234,7 @@ def to_kaldi_pitch(pitch: np.ndarray) -> np.ndarray:
     Raises:
         ValueError: If no frame is voiced, or if the interpolated pitch is not positive everywhere.
     """
-    to_remove = _predict_voicing(pitch[:, 0]) == 0  # interpolate pitch values over the unvoiced frames
+    to_remove = detect_voicing(pitch[:, 0]) == 0  # interpolate pitch values over the unvoiced frames
     if np.all(to_remove):
         raise ValueError("No voiced frames")
     data = pitch[:, 1].copy()
@@ -227,7 +247,7 @@ def to_kaldi_pitch(pitch: np.ndarray) -> np.ndarray:
     if not np.all(data > 0):
         raise ValueError("Not all pitch values are positive after interpolation")
     grid = np.linspace(0, 1, 4096)
-    nccf = np.interp(pitch[:, 0], _nccf_to_pov(grid), grid, left=0.0, right=1.0)
+    nccf = np.interp(pitch[:, 0], nccf_to_pov(grid), grid, left=0.0, right=1.0)
     return np.stack([nccf, data], axis=1)
 
 
@@ -260,7 +280,9 @@ class CrepePredictor:
 
         Raises:
             FileNotFoundError: If ``checkpoint`` is given but does not exist.
-            ValueError: If the downloaded checkpoint does not match its expected checksum.
+            ValueError: If ``checkpoint`` is omitted and ``capacity`` is not a valid capacity.
+            RuntimeError: If the downloaded checkpoint does not match its expected checksum.
+            urllib.error.URLError: If the checkpoint must be downloaded and the download fails.
         """
         self.capacity = capacity
         path = _resolve_checkpoint(capacity, checkpoint)
@@ -269,6 +291,30 @@ class CrepePredictor:
             sess_options=_default_session_options() if session_options is None else session_options,
             providers=list(providers) if providers else ["CPUExecutionProvider"],
         )
+
+    @classmethod
+    def download(cls, capacity: Capacity) -> Path:
+        """Download the checkpoint of a capacity into the cache, unless it is already there.
+
+        Args:
+            capacity: Model size: ``"tiny"``, ``"small"``, ``"medium"``, ``"large"``, or ``"full"``.
+
+        Returns:
+            The path of the checkpoint in the cache, under ``$CREPE_CACHE_DIR``,
+            ``$XDG_CACHE_HOME``, or ``~/.cache/crepe_predictor/checkpoints``.
+
+        Raises:
+            ValueError: If ``capacity`` is not a valid capacity.
+            RuntimeError: If the downloaded checkpoint does not match its expected checksum.
+                Nothing is written to the cache then.
+            urllib.error.URLError: If the download fails, e.g. without network access.
+        """
+        if capacity not in _CHECKSUMS:
+            raise ValueError(f"invalid capacity {capacity!r}: choose in {', '.join(map(repr, _CHECKSUMS))}")
+        path = _cache_dir() / f"{capacity}.onnx"
+        if not path.is_file():
+            _download(capacity, path)
+        return path
 
     def __call__(
         self,
