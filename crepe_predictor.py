@@ -22,11 +22,11 @@ _CENTS_MAPPING = np.linspace(0, 7180, 360) + 1997.3794084376191
 _SAMPLE_RATE = 16000
 _TIMEOUT = 30
 _REMOTE_URLS = {
-    "tiny": "https://media.githubusercontent.com/media/mxmpl/crepe-predictor/main/checkpoints/tiny.onnx",
-    "small": "https://media.githubusercontent.com/media/mxmpl/crepe-predictor/main/checkpoints/small.onnx",
-    "medium": "https://media.githubusercontent.com/media/mxmpl/crepe-predictor/main/checkpoints/medium.onnx",
-    "large": "https://media.githubusercontent.com/media/mxmpl/crepe-predictor/main/checkpoints/large.onnx",
-    "full": "https://media.githubusercontent.com/media/mxmpl/crepe-predictor/main/checkpoints/full.onnx",
+    "tiny": "https://cognitive-ml.fr/downloads/crepe-predictor/v1/tiny.onnx",
+    "small": "https://cognitive-ml.fr/downloads/crepe-predictor/v1/small.onnx",
+    "medium": "https://cognitive-ml.fr/downloads/crepe-predictor/v1/medium.onnx",
+    "large": "https://cognitive-ml.fr/downloads/crepe-predictor/v1/large.onnx",
+    "full": "https://cognitive-ml.fr/downloads/crepe-predictor/v1/full.onnx",
 }
 _CHECKSUMS = {
     "tiny": "345b8ed787dc94236f237f234c6fb3f3f389291315b44909643c011b7a16f8c7",
@@ -144,7 +144,12 @@ def detect_voicing(pov: np.ndarray) -> np.ndarray:
 
     Returns:
         A 1-D integer array of the same length: 1 for voiced frames, 0 for unvoiced ones.
+
+    Raises:
+        ValueError: If ``pov`` is not 1-D, or if it is empty.
     """
+    if pov.ndim != 1 or len(pov) == 0:
+        raise ValueError(f"pov must be a non-empty 1-D array: got an array of shape {pov.shape}")
     means, variance = np.array([0.0, 1.0]), 0.25  # unvoiced and voiced states
     log_emit = -((pov[:, None] - means) ** 2) / (2 * variance)  # gaussian, up to a constant
     log_start = np.log([0.5, 0.5])
@@ -232,7 +237,8 @@ def to_kaldi_pitch(pitch: np.ndarray) -> np.ndarray:
         interpolated over unvoiced frames so that it is positive everywhere.
 
     Raises:
-        ValueError: If no frame is voiced, or if the interpolated pitch is not positive everywhere.
+        ValueError: If ``pitch`` is empty, if no frame is voiced, or if the interpolated pitch is
+            not positive everywhere.
     """
     to_remove = detect_voicing(pitch[:, 0]) == 0  # interpolate pitch values over the unvoiced frames
     if np.all(to_remove):

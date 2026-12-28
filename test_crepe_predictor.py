@@ -249,6 +249,12 @@ def test_detect_voicing_smooths_isolated_frames():
     np.testing.assert_array_equal(voicing, expected)
 
 
+@pytest.mark.parametrize("shape", [(0,), (10, 2)])
+def test_detect_voicing_raises_on_empty_or_multidimensional_pov(shape):
+    with pytest.raises(ValueError, match="non-empty 1-D array"):
+        detect_voicing(np.zeros(shape))
+
+
 def test_nccf_to_pov_is_increasing_probability():
     nccf = np.linspace(0, 1, 101)
     pov = nccf_to_pov(nccf)
